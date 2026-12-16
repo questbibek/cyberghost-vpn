@@ -229,6 +229,21 @@ cmd_nopass() {
   esac
 }
 
+cmd_debug() {
+  local cc="${1:-de}" out=/tmp/cyberghost-debug.trace
+  command -v strace >/dev/null || { sudo apt-get install -y -qq strace || fail "need strace"; }
+  cc="$(resolve_cc "$cc")" || exit 1
+  # shellcheck disable=SC2207
+  local p=($(proto_args))
+  say "Debug: one $VPN_PROTOCOL connect to $cc, recording what CyberGhost runs -> $out"
+  ( cd /tmp && sudo strace -f -s 400 -e trace=execve,write -o "$out" "$CG" --traffic --country-code "$cc" "${p[@]}" --connect )
+  sudo chmod 644 "$out"
+  ip -br link | grep -iE 'wg|tun|cyber' || warn "no VPN interface came up"
+  cmd_ip
+  cg --stop >/dev/null 2>&1 || true
+  ok "trace saved: $out  (share it to diagnose; then run vpnoff if needed)"
+}
+
 cmd_edit()      { save_env_if_missing; "${EDITOR:-nano}" "$ENV_FILE"; }
 save_env_if_missing() { [ -f "$ENV_FILE" ] || save_env; }
 cmd_setup()     { bash "$APP_DIR/cyberghost-setup.sh" "$@"; }
@@ -263,6 +278,7 @@ $(c 36)CyberGhost VPN$(c 0) - short commands
   vpn autostart on|off      connect automatically at boot
   vpn nopass on|off         no sudo password for vpn commands
   vpn login                 log in again / change account
+  vpn debug [cc]            record why a connect fails (/tmp/cyberghost-debug.trace)
   vpn edit                  edit $ENV_FILE
   vpn setup                 run the full setup again (safe)
   vpn uninstall             remove the CyberGhost CLI
@@ -315,7 +331,7 @@ EOF
         esac
         case "${w[0]:-}" in
           ""|menu) ;;
-          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|edit|setup|help)
+          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|edit|setup|debug|help)
             ( bash "$SELF" "${w[@]}" ) ;;
           *) warn "unknown choice: $a  (type a number, h for help, or a command like: vpnon de)" ;;
         esac ;;
@@ -346,6 +362,7 @@ case "$CMD" in
   nopass)              cmd_nopass "$@" ;;
   login)               cmd_login ;;
   edit)                cmd_edit ;;
+  debug)               cmd_debug "$@" ;;
   setup)               cmd_setup "$@" ;;
   uninstall)           cmd_uninstall ;;
   help|-h|--help)      cmd_help ;;
