@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# =============================================================
+#  vpn - CyberGhost VPN made short (Ubuntu / Debian)
+#
+#    vpn                 menu
+#    vpn on [cc] [city]  connect (default country from .env)
+#    vpn off             disconnect
+#    vpn help            every command
+#
+#  Settings:  ~/cyberghost-vpn/.env   (no password stored here;
+#  the CyberGhost CLI keeps its own login token in ~/.cyberghost)
+# =============================================================
+set -uo pipefail
+
+APP_DIR="${CYBERGHOST_VPN_HOME:-$HOME/cyberghost-vpn}"
+ENV_FILE="$APP_DIR/.env"
+CG=/usr/bin/cyberghostvpn
+UNIT=/etc/systemd/system/cyberghost-vpn.service
+SUDOERS=/etc/sudoers.d/cyberghost-vpn
+
+c()    { [ -t 1 ] && printf '\033[%sm' "$1" || true; }
+say()  { echo "$(c 36)==> $*$(c 0)"; }
+ok()   { echo "$(c 32)  OK $*$(c 0)"; }
+warn() { echo "$(c 33)  !  $*$(c 0)"; }
+info() { echo "     $*"; }
+fail() { echo "$(c 31)  X  $*$(c 0)" >&2; exit 1; }
+
+# ---------- settings ----------
+VPN_COUNTRY="us"; VPN_CITY=""; VPN_TYPE="traffic"; VPN_PROTOCOL="openvpn"
+# shellcheck disable=SC1090
+[ -f "$ENV_FILE" ] && . "$ENV_FILE"
+
+save_env() {
+  mkdir -p "$APP_DIR"
+  cat > "$ENV_FILE" <<EOF
+# CyberGhost VPN defaults (used by "vpn on" with no arguments)
+VPN_COUNTRY="$VPN_COUNTRY"
+VPN_CITY="$VPN_CITY"
+# traffic | torrent | streaming
+VPN_TYPE="$VPN_TYPE"
+# openvpn | wireguard
+VPN_PROTOCOL="$VPN_PROTOCOL"
+EOF
+  chmod 600 "$ENV_FILE"
+}
+
+# The CLI must run as root. It finds its login in /home/$SUDO_USER/.cyberghost
+# (it ignores $HOME), so sudo from your own user is all it needs.
+cg() {
+  [ -x "$CG" ] || fail "CyberGhost CLI is not installed. Run: bash $APP_DIR/cyberghost-setup.sh"
+  sudo "$CG" "$@"
+}
+logged_in() { sudo test -f "/home/$USER/.cyberghost/config.ini"; }
+
+proto_args() { [ "$VPN_PROTOCOL" = wireguard ] && echo "--wireguard" || true; }
+
+# ---------- commands ----------
+cmd_on() {
+  local cc="${1:-$VPN_COUNTRY}" city="${2:-}" args=()
+  [ -z "$city" ] && [ -z "${1:-}" ] && city="$VPN_CITY"
+  logged_in || fail "not logged in yet. Run: vpn login"
+  case "$VPN_TYPE" in
+    torrent)   args+=(--torrent) ;;
+    streaming) args+=(--streaming "${VPN_STREAMING:-netflix}") ;;
+    *)         args+=(--traffic) ;;
+  esac
+  args+=(--country-code "$cc")
+  [ -n "$city" ] && args+=(--city "$city")
+  # shellcheck disable=SC2207
+  args+=($(proto_args))
+  say "Connecting: $cc${city:+ / $city} ($VPN_TYPE, $VPN_PROTOCOL)"
+  cg "${args[@]}" --connect && cmd_ip
+}
+
+cmd_server() {
+  [ -n "${1:-}" ] || fail "usage: vpn server <server-name>   (see: vpn list <cc> <city>)"
+  # shellcheck disable=SC2207
+  local p=($(proto_args))
+  cg --server "$1" "${p[@]}" --connect && cmd_ip
+}
+
+cmd_off()    { say "Disconnecting"; cg --stop; ok "disconnected"; }
+cmd_status() {
+  say "CyberGhost"; cg --status
+  [ "$VPN_PROTOCOL" = wireguard ] && command -v wg >/dev/null && sudo wg show 2>/dev/null | head -5
+  cmd_ip
+  info "Defaults: country=$VPN_COUNTRY${VPN_CITY:+ city=$VPN_CITY} type=$VPN_TYPE protocol=$VPN_PROTOCOL"
+  systemctl is-enabled cyberghost-vpn >/dev/null 2>&1 && info "Autostart: on" || info "Autostart: off"
+}
+cmd_ip() {
+  local j
+  j=$(curl -s --max-time 6 https://ipinfo.io/json) || { warn "could not reach ipinfo.io"; return 0; }
+  "${PY:-python3}" - "$j" <<'PY' 2>/dev/null || echo "$j"
+import json, sys
+d = json.loads(sys.argv[1])
+print("     Public IP: %s  (%s, %s, %s)" % (d.get("ip"), d.get("city"), d.get("country"), d.get("org")))
+PY
+}
+
+cmd_list() {
+  case "${1:-}" in
+    torrent)   shift; cg --torrent --country-code "$@" ;;
+    streaming) shift; cg --streaming "${1:-}" --country-code "${@:2}" ;;
+    "")        cg --traffic --country-code ;;
+    *)         if [ -n "${2:-}" ]; then cg --traffic --country-code "$1" --city "$2"; else cg --traffic --country-code "$1"; fi ;;
+  esac
+}
+
+cmd_torrent()   { VPN_TYPE=torrent cmd_on "$@"; }
+cmd_stream()    { local s="${1:-netflix}"; shift || true; VPN_TYPE=streaming VPN_STREAMING="$s" cmd_on "$@"; }
+
+cmd_default() {
+  [ -n "${1:-}" ] || { info "country=$VPN_COUNTRY city=${VPN_CITY:-(random)} type=$VPN_TYPE protocol=$VPN_PROTOCOL"; return; }
+  VPN_COUNTRY="$1"; VPN_CITY="${2:-}"; save_env; ok "default is now $VPN_COUNTRY${VPN_CITY:+ / $VPN_CITY}"
+}
+cmd_proto() {
+  case "${1:-}" in
+    openvpn|wireguard) VPN_PROTOCOL="$1"; save_env; ok "protocol: $1 (next connect)" ;;
+    *) info "protocol: $VPN_PROTOCOL   change with: vpn proto openvpn|wireguard" ;;
+  esac
+}
+cmd_type() {
+  case "${1:-}" in
+    traffic|torrent|streaming) VPN_TYPE="$1"; save_env; ok "server type: $1" ;;
+    *) info "type: $VPN_TYPE   change with: vpn type traffic|torrent|streaming" ;;
+  esac
+}
+
+cmd_login() {
+  if [ ! -x "$CG" ]; then
+    warn "CyberGhost is not installed yet - starting the setup (it includes the login)"
+    cmd_setup; return
+  fi
+  say "CyberGhost login (use your CyberGhost account username/email and password)"
+  cg --setup
+}
+
+cmd_autostart() {
+  case "${1:-}" in
+    on)
+      local args="--traffic --country-code $VPN_COUNTRY"
+      [ "$VPN_PROTOCOL" = wireguard ] && args="$args --wireguard"
+      sudo tee "$UNIT" >/dev/null <<EOF
+[Unit]
+Description=CyberGhost VPN ($VPN_COUNTRY)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=SUDO_USER=$USER
+ExecStart=$CG $args --connect
+ExecStop=$CG --stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      sudo systemctl daemon-reload && sudo systemctl enable cyberghost-vpn >/dev/null 2>&1
+      ok "autostart on: connects to $VPN_COUNTRY at boot" ;;
+    off)
+      sudo systemctl disable cyberghost-vpn >/dev/null 2>&1; sudo rm -f "$UNIT"; sudo systemctl daemon-reload
+      ok "autostart off" ;;
+    *) systemctl is-enabled cyberghost-vpn >/dev/null 2>&1 && info "autostart: on" || info "autostart: off"
+       info "change with: vpn autostart on|off" ;;
+  esac
+}
+
+cmd_nopass() {
+  case "${1:-}" in
+    on)
+      echo "$USER ALL=(root) NOPASSWD: $CG" | sudo tee "$SUDOERS" >/dev/null
+      sudo chmod 440 "$SUDOERS"
+      if sudo visudo -cf "$SUDOERS" >/dev/null; then ok "vpn commands no longer ask for your sudo password"
+      else sudo rm -f "$SUDOERS"; fail "sudoers rule rejected; removed"; fi ;;
+    off) sudo rm -f "$SUDOERS"; ok "sudo password required again" ;;
+    *) [ -f "$SUDOERS" ] && info "no-password mode: on" || info "no-password mode: off"
+       info "change with: vpn nopass on|off  (only allows the cyberghostvpn command)" ;;
+  esac
+}
+
+cmd_edit()      { save_env_if_missing; "${EDITOR:-nano}" "$ENV_FILE"; }
+save_env_if_missing() { [ -f "$ENV_FILE" ] || save_env; }
+cmd_setup()     { bash "$APP_DIR/cyberghost-setup.sh" "$@"; }
+cmd_uninstall() {
+  cmd_autostart off >/dev/null 2>&1; cmd_nopass off >/dev/null 2>&1
+  [ -x "$CG" ] && cg --stop >/dev/null 2>&1
+  sudo rm -rf /usr/local/cyberghost "/home/$USER/.cyberghost"; sudo rm -f "$CG"
+  [ -f "$HOME/.bashrc" ] && sed -i '/# >>> cyberghost-vpn >>>/,/# <<< cyberghost-vpn <<</d' "$HOME/.bashrc"
+  [ -f "$HOME/.zshrc" ]  && sed -i '/# >>> cyberghost-vpn >>>/,/# <<< cyberghost-vpn <<</d' "$HOME/.zshrc"
+  ok "CyberGhost CLI removed (this folder $APP_DIR is kept; delete it yourself if you like)"
+}
+
+cmd_help() {
+  cat <<EOF
+$(c 36)CyberGhost VPN$(c 0) - short commands
+
+  vpn                       menu
+  vpn on  [cc] [city]       connect   (alias: vpnon)     e.g. vpn on de / vpn on us "new york"
+  vpn off                   disconnect (alias: vpnoff)
+  vpn status                connected? + public IP (alias: vpnstatus)
+  vpn ip                    public IP only
+  vpn list [cc] [city]      countries / cities / servers (alias: vpnlist)
+  vpn list torrent [cc]     torrent countries
+  vpn list streaming [svc]  streaming services
+  vpn server <name>         connect to an exact server
+  vpn torrent [cc]          connect to a torrent server
+  vpn stream [svc] [cc]     connect for streaming, e.g. vpn stream netflix us
+  vpn default [cc] [city]   show/set the default country for "vpn on"
+  vpn proto openvpn|wireguard
+  vpn type traffic|torrent|streaming
+  vpn autostart on|off      connect automatically at boot
+  vpn nopass on|off         no sudo password for vpn commands
+  vpn login                 log in again / change account
+  vpn edit                  edit $ENV_FILE
+  vpn setup                 run the full setup again (safe)
+  vpn uninstall             remove the CyberGhost CLI
+
+$(c 36)Short aliases$(c 0) (type these anywhere)
+
+  vpnon [cc] [city]   connect          vpnoff      disconnect
+  vpnstatus           status + IP      vpnip       public IP only
+  vpnlist [cc]        countries/cities vpnhelp     this help
+  vpnsetup            install / log in / re-run setup
+  vpn                 menu
+EOF
+}
+
+cmd_menu() {
+  while true; do
+    echo; say "CyberGhost VPN  (default: $VPN_COUNTRY, $VPN_TYPE, $VPN_PROTOCOL)"
+    cat <<EOF
+  1) Connect (default country)     6) Change default country
+  2) Connect to another country    7) Switch OpenVPN / WireGuard
+  3) Disconnect                    8) Autostart on boot on/off
+  4) Status + public IP            9) Log in again / setup
+  5) List countries                h) Help (all commands)
+                                   0) Quit
+
+  Shortcuts: vpnon [cc]  vpnoff  vpnstatus  vpnlist [cc]  vpnip  vpnhelp  vpnsetup
+EOF
+    local a; read -rp "Choose: " a </dev/tty || return
+    # each action runs in a subshell so an error returns to the menu instead of closing it
+    case "$a" in
+      1) ( cmd_on ) ;;
+      2) read -rp "Country code (e.g. de, uk, nl): " a </dev/tty; ( cmd_on "$a" ) ;;
+      3) ( cmd_off ) ;;
+      4) ( cmd_status ) ;;
+      5) ( cmd_list ) ;;
+      6) read -rp "Country code: " a </dev/tty; local ci; read -rp "City (Enter = random): " ci </dev/tty; ( cmd_default "$a" "$ci" ) ;;
+      7) if [ "$VPN_PROTOCOL" = openvpn ]; then ( cmd_proto wireguard ); else ( cmd_proto openvpn ); fi ;;
+      8) if systemctl is-enabled cyberghost-vpn >/dev/null 2>&1; then ( cmd_autostart off ); else ( cmd_autostart on ); fi ;;
+      9) ( cmd_login ) ;;
+      h|H|help|\?) cmd_help ;;
+      0|q|"") return ;;
+      *) warn "unknown choice: $a" ;;
+    esac
+    # shellcheck disable=SC1090
+    [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+  done
+}
+
+PY=$(command -v python3 || true)
+CMD="${1:-menu}"; shift 2>/dev/null || true
+case "$CMD" in
+  menu)                cmd_menu ;;
+  on|connect|c)        cmd_on "$@" ;;
+  off|stop|disconnect|d) cmd_off ;;
+  status|s)            cmd_status ;;
+  ip)                  cmd_ip ;;
+  list|ls)             cmd_list "$@" ;;
+  server)              cmd_server "$@" ;;
+  torrent)             cmd_torrent "$@" ;;
+  stream|streaming)    cmd_stream "$@" ;;
+  default|country)     cmd_default "$@" ;;
+  proto|protocol)      cmd_proto "$@" ;;
+  type)                cmd_type "$@" ;;
+  autostart)           cmd_autostart "$@" ;;
+  nopass)              cmd_nopass "$@" ;;
+  login)               cmd_login ;;
+  edit)                cmd_edit ;;
+  setup)               cmd_setup "$@" ;;
+  uninstall)           cmd_uninstall ;;
+  help|-h|--help)      cmd_help ;;
+  *)                   warn "unknown command: $CMD"; cmd_help; exit 2 ;;
+esac
