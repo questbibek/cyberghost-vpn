@@ -101,7 +101,7 @@ say "4/5 Default country"
 # shellcheck disable=SC1091
 [ -f "$APP_DIR/.env" ] && . "$APP_DIR/.env"
 cur="${VPN_COUNTRY:-us}"
-read -rp "Default country code for 'vpn on' (us, uk, de, nl, sg, jp, ...) [$cur]: " cc </dev/tty
+read -rp "Default country code for 'vpn on' (code or name: np, us, gb, de, sg, germany, ...) [$cur]: " cc </dev/tty
 cc="${cc:-$cur}"; cc="$(echo "$cc" | tr '[:upper:]' '[:lower:]')"
 read -rp "Protocol: 1) OpenVPN  2) WireGuard (faster) [${VPN_PROTOCOL:-openvpn}]: " p </dev/tty
 case "$p" in 2|w*) proto=wireguard ;; 1|o*) proto=openvpn ;; *) proto="${VPN_PROTOCOL:-openvpn}" ;; esac

@@ -59,6 +59,7 @@ cmd_on() {
   local cc="${1:-$VPN_COUNTRY}" city="${2:-}" args=()
   [ -z "$city" ] && [ -z "${1:-}" ] && city="$VPN_CITY"
   logged_in || fail "not logged in yet. Run: vpn login"
+  cc="$(resolve_cc "$cc")" || exit 1
   case "$VPN_TYPE" in
     torrent)   args+=(--torrent) ;;
     streaming) args+=(--streaming "${VPN_STREAMING:-netflix}") ;;
@@ -97,13 +98,62 @@ print("     Public IP: %s  (%s, %s, %s)" % (d.get("ip"), d.get("city"), d.get("c
 PY
 }
 
+# ---------- countries: full name <-> code ----------
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/cyberghost-vpn/countries.tsv"
+
+countries() {  # prints "Name<TAB>CODE" sorted by name; cached for a day
+  if [ ! -s "$CACHE" ] || [ -n "$(find "$CACHE" -mmin +1440 2>/dev/null)" ]; then
+    mkdir -p "$(dirname "$CACHE")"
+    cg --traffic --country-code 2>/dev/null \
+      | awk -F'|' 'NF>=4 && $2 ~ /[0-9]/ { n=$3; c=$4; gsub(/^ +| +$/,"",n); gsub(/ /,"",c); print n "\t" c }' \
+      | sort -f > "$CACHE.tmp" && [ -s "$CACHE.tmp" ] && mv "$CACHE.tmp" "$CACHE"
+    rm -f "$CACHE.tmp"
+  fi
+  [ -s "$CACHE" ] || fail "could not get the country list from CyberGhost"
+  cat "$CACHE"
+}
+
+# "germany" / "united states" / "uk" / "de" -> "de"
+resolve_cc() {
+  local q m n
+  q="$(echo "$*" | tr '[:upper:]' '[:lower:]')"
+  case "$q" in uk|england|britain|great\ britain) q=gb ;; usa|america) q=us ;; uae) q=ae ;; esac
+  m="$(countries | awk -F'\t' -v q="$q" 'tolower($2)==q {print $2; exit}')"
+  [ -z "$m" ] && m="$(countries | awk -F'\t' -v q="$q" 'tolower($1)==q {print $2; exit}')"
+  if [ -z "$m" ]; then
+    n="$(countries | awk -F'\t' -v q="$q" 'index(tolower($1),q)' )"
+    case "$(printf '%s' "$n" | grep -c .)" in
+      0) fail "no country matches \"$*\"  (see: vpnlist)" ;;
+      1) m="$(printf '%s' "$n" | cut -f2)" ;;
+      *) warn "\"$*\" matches several:"; printf '%s\n' "$n" | awk -F'\t' '{printf "     %-24s %s\n", $1, $2}' >&2
+         fail "be more specific, or use the code" ;;
+    esac
+  fi
+  echo "$m" | tr '[:upper:]' '[:lower:]'
+}
+
+print_countries() {  # 3 columns: "Germany ....... DE"
+  awk -F'\t' '{ printf "  %-22s %-3s%s", $1, $2, (NR%3==0 ? "\n" : "   ") } END { if (NR%3) print "" }'
+}
+
 cmd_list() {
   case "${1:-}" in
     torrent)   shift; cg --torrent --country-code "$@" ;;
     streaming) shift; cg --streaming "${1:-}" --country-code "${@:2}" ;;
-    "")        cg --traffic --country-code ;;
-    *)         if [ -n "${2:-}" ]; then cg --traffic --country-code "$1" --city "$2"; else cg --traffic --country-code "$1"; fi ;;
+    "")        say "Countries (name / code)  -  connect with: vpnon <code or name>"
+               countries | print_countries
+               info "$(countries | grep -c .) countries.  Search: vpn find <name>" ;;
+    *)         local cc; cc="$(resolve_cc "$1")" || exit 1
+               if [ -n "${2:-}" ]; then cg --traffic --country-code "$cc" --city "$2"; else cg --traffic --country-code "$cc"; fi ;;
   esac
+}
+
+cmd_find() {
+  [ -n "${1:-}" ] || fail "usage: vpn find <part of a name or code>   e.g. vpn find united"
+  local q r; q="$(echo "$*" | tr '[:upper:]' '[:lower:]')"
+  r="$(countries | awk -F'\t' -v q="$q" 'index(tolower($1),q) || tolower($2)==q')"
+  [ -n "$r" ] || fail "nothing matches \"$*\""
+  printf '%s\n' "$r" | awk -F'\t' '{printf "  %-24s %s\n", $1, $2}'
 }
 
 cmd_torrent()   { VPN_TYPE=torrent cmd_on "$@"; }
@@ -111,7 +161,7 @@ cmd_stream()    { local s="${1:-netflix}"; shift || true; VPN_TYPE=streaming VPN
 
 cmd_default() {
   [ -n "${1:-}" ] || { info "country=$VPN_COUNTRY city=${VPN_CITY:-(random)} type=$VPN_TYPE protocol=$VPN_PROTOCOL"; return; }
-  VPN_COUNTRY="$1"; VPN_CITY="${2:-}"; save_env; ok "default is now $VPN_COUNTRY${VPN_CITY:+ / $VPN_CITY}"
+  VPN_COUNTRY="$(resolve_cc "$1")" || exit 1; VPN_CITY="${2:-}"; save_env; ok "default is now $VPN_COUNTRY${VPN_CITY:+ / $VPN_CITY}"
 }
 cmd_proto() {
   case "${1:-}" in
@@ -196,11 +246,12 @@ cmd_help() {
 $(c 36)CyberGhost VPN$(c 0) - short commands
 
   vpn                       menu
-  vpn on  [cc] [city]       connect   (alias: vpnon)     e.g. vpn on de / vpn on us "new york"
+  vpn on  [cc] [city]       connect   (alias: vpnon)     e.g. vpn on de / vpn on germany / vpn on us "new york"
   vpn off                   disconnect (alias: vpnoff)
   vpn status                connected? + public IP (alias: vpnstatus)
   vpn ip                    public IP only
-  vpn list [cc] [city]      countries / cities / servers (alias: vpnlist)
+  vpn list [cc] [city]      countries A-Z with codes / cities / servers (alias: vpnlist)
+  vpn find <name>           look up a code, e.g. vpn find united
   vpn list torrent [cc]     torrent countries
   vpn list streaming [svc]  streaming services
   vpn server <name>         connect to an exact server
@@ -234,7 +285,7 @@ cmd_menu() {
   2) Connect to another country    7) Switch OpenVPN / WireGuard
   3) Disconnect                    8) Autostart on boot on/off
   4) Status + public IP            9) Log in again / setup
-  5) List countries                h) Help (all commands)
+  5) List countries A-Z            h) Help (all commands)
                                    0) Quit
 
   Shortcuts: vpnon [cc]  vpnoff  vpnstatus  vpnlist [cc]  vpnip  vpnhelp  vpnsetup
@@ -243,11 +294,11 @@ EOF
     # each action runs in a subshell so an error returns to the menu instead of closing it
     case "$a" in
       1) ( cmd_on ) ;;
-      2) read -rp "Country code (e.g. de, uk, nl): " a </dev/tty; ( cmd_on "$a" ) ;;
+      2) read -rp "Country name or code (e.g. germany, de, uk): " a </dev/tty; ( cmd_on "$a" ) ;;
       3) ( cmd_off ) ;;
       4) ( cmd_status ) ;;
       5) ( cmd_list ) ;;
-      6) read -rp "Country code: " a </dev/tty; local ci; read -rp "City (Enter = random): " ci </dev/tty; ( cmd_default "$a" "$ci" ) ;;
+      6) read -rp "Country name or code: " a </dev/tty; local ci; read -rp "City (Enter = random): " ci </dev/tty; ( cmd_default "$a" "$ci" ) ;;
       7) if [ "$VPN_PROTOCOL" = openvpn ]; then ( cmd_proto wireguard ); else ( cmd_proto openvpn ); fi ;;
       8) if systemctl is-enabled cyberghost-vpn >/dev/null 2>&1; then ( cmd_autostart off ); else ( cmd_autostart on ); fi ;;
       9) ( cmd_login ) ;;
@@ -264,7 +315,7 @@ EOF
         esac
         case "${w[0]:-}" in
           ""|menu) ;;
-          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|edit|setup|help)
+          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|edit|setup|help)
             ( bash "$SELF" "${w[@]}" ) ;;
           *) warn "unknown choice: $a  (type a number, h for help, or a command like: vpnon de)" ;;
         esac ;;
@@ -284,6 +335,7 @@ case "$CMD" in
   status|s)            cmd_status ;;
   ip)                  cmd_ip ;;
   list|ls)             cmd_list "$@" ;;
+  find|search)         cmd_find "$@" ;;
   server)              cmd_server "$@" ;;
   torrent)             cmd_torrent "$@" ;;
   stream|streaming)    cmd_stream "$@" ;;

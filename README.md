@@ -21,13 +21,14 @@ own login. It then asks for a default country and adds the shell commands. Re-ru
 | `vpnon de` / `vpn on us "new york"` | connect to a country / city |
 | `vpnoff` | disconnect |
 | `vpnstatus` | connected? + public IP |
-| `vpnlist` / `vpnlist us` | countries / cities |
+| `vpnlist` / `vpnlist us` | countries A-Z with full name + code / cities |
 | `vpn` | menu (`h` = help) |
 | `vpnhelp` | every command |
 | `vpnip` | public IP only |
 | `vpnsetup` | install / log in / re-run setup |
 | `vpn torrent nl`, `vpn stream netflix us` | special servers |
-| `vpn default uk`, `vpn proto wireguard` | change the defaults |
+| `vpn find united` | look up a country code by name |
+| `vpn default germany`, `vpn proto wireguard` | change the defaults (names or codes) |
 | `vpn autostart on\|off` | connect at boot (systemd) |
 | `vpn nopass on\|off` | no sudo password for vpn commands |
 | `vpn login` | log in again |
