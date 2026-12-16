@@ -70,19 +70,38 @@ cmd_on() {
   # shellcheck disable=SC2207
   args+=($(proto_args))
   say "Connecting: $cc${city:+ / $city} ($VPN_TYPE, $VPN_PROTOCOL)"
-  cg "${args[@]}" --connect && cmd_ip
+  cg "${args[@]}" --connect
+  verify_up
+}
+
+# The CyberGhost CLI often exits 0 even when the tunnel never came up, so check for real.
+vpn_iface() { ip -br link 2>/dev/null | awk '$1 ~ /^(wg|tun|cyberghost)/ {sub(/@.*/,"",$1); print $1; exit}'; }
+verify_up() {
+  local i
+  for _ in 1 2 3 4 5; do i="$(vpn_iface)"; [ -n "$i" ] && break; sleep 1; done
+  if [ -n "$i" ]; then
+    ok "tunnel up ($i)"; cmd_ip
+  else
+    echo "$(c 31)  X  connect FAILED: no VPN interface came up - your traffic is NOT protected$(c 0)" >&2
+    info "try: vpn proto openvpn   (then connect again)" >&2
+    info "or record the reason: vpn debug ${cc:-de}" >&2
+    cmd_ip; return 1
+  fi
 }
 
 cmd_server() {
   [ -n "${1:-}" ] || fail "usage: vpn server <server-name>   (see: vpn list <cc> <city>)"
   # shellcheck disable=SC2207
   local p=($(proto_args))
-  cg --server "$1" "${p[@]}" --connect && cmd_ip
+  cg --server "$1" "${p[@]}" --connect
+  verify_up
 }
 
 cmd_off()    { say "Disconnecting"; cg --stop; ok "disconnected"; }
 cmd_status() {
   say "CyberGhost"; cg --status
+  local i; i="$(vpn_iface)"
+  if [ -n "$i" ]; then ok "tunnel interface: $i"; else warn "no VPN interface - NOT connected"; fi
   [ "$VPN_PROTOCOL" = wireguard ] && command -v wg >/dev/null && sudo wg show 2>/dev/null | head -5
   cmd_ip
   info "Defaults: country=$VPN_COUNTRY${VPN_CITY:+ city=$VPN_CITY} type=$VPN_TYPE protocol=$VPN_PROTOCOL"
@@ -122,14 +141,37 @@ resolve_cc() {
   [ -z "$m" ] && m="$(countries | awk -F'\t' -v q="$q" 'tolower($1)==q {print $2; exit}')"
   if [ -z "$m" ]; then
     n="$(countries | awk -F'\t' -v q="$q" 'index(tolower($1),q)' )"
+    # nothing contains it: try typo-tolerant match (edit distance), e.g. "singapoure" -> Singapore
+    [ -z "$n" ] && n="$(countries | fuzzy_cc "$q")"
     case "$(printf '%s' "$n" | grep -c .)" in
       0) fail "no country matches \"$*\"  (see: vpnlist)" ;;
-      1) m="$(printf '%s' "$n" | cut -f2)" ;;
+      1) m="$(printf '%s' "$n" | cut -f2)"
+         [ "$(printf '%s' "$n" | cut -f1 | tr '[:upper:]' '[:lower:]')" = "$q" ] || info "using $(printf '%s' "$n" | cut -f1)" >&2 ;;
       *) warn "\"$*\" matches several:"; printf '%s\n' "$n" | awk -F'\t' '{printf "     %-24s %s\n", $1, $2}' >&2
          fail "be more specific, or use the code" ;;
     esac
   fi
   echo "$m" | tr '[:upper:]' '[:lower:]'
+}
+
+# reads "Name<TAB>CODE" lines; prints the closest name(s) within a small edit distance
+fuzzy_cc() {
+  awk -F'\t' -v q="$1" '
+    function lev(a, b,   i, j, la, lb, d, cost, x) {
+      la = length(a); lb = length(b)
+      for (i = 0; i <= la; i++) d[i, 0] = i
+      for (j = 0; j <= lb; j++) d[0, j] = j
+      for (i = 1; i <= la; i++) for (j = 1; j <= lb; j++) {
+        cost = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+        x = d[i-1, j] + 1
+        if (d[i, j-1] + 1 < x) x = d[i, j-1] + 1
+        if (d[i-1, j-1] + cost < x) x = d[i-1, j-1] + cost
+        d[i, j] = x
+      }
+      return d[la, lb]
+    }
+    { s = lev(q, tolower($1)); if (best == "" || s < best) { best = s; out = $0 } else if (s == best) out = out "\n" $0 }
+    END { max = int(length(q) / 4); if (max < 1) max = 1; if (best != "" && best <= max) print out }'
 }
 
 print_countries() {  # 3 columns: "Germany ....... DE"
@@ -183,6 +225,53 @@ cmd_login() {
   fi
   say "CyberGhost login (use your CyberGhost account username/email and password)"
   cg --setup
+}
+
+# Show the saved CyberGhost login (secrets masked; --reveal shows the password)
+cmd_account() {
+  local d="/home/$USER/.cyberghost" reveal=0
+  case "${1:-}" in --reveal|-r|reveal) reveal=1 ;; esac
+  [ -f "$d/config.ini" ] || fail "no saved login ($d/config.ini missing). Run: vpn login"
+  if [ "$reveal" = 1 ]; then
+    local yn; read -rp "Show the account password on screen? [y/N] " yn </dev/tty
+    case "$yn" in y|Y|yes) ;; *) reveal=0 ;; esac
+  fi
+  say "CyberGhost account (saved login in $d)"
+  "${PY:-python3}" -I - "$d" "$reveal" <<'PY'
+import base64, configparser, json, os, sys, time
+d, reveal = sys.argv[1], sys.argv[2] == "1"
+def mask(s):
+    if not s: return "(empty)"
+    if len(s) <= 4: return "*" * len(s)
+    return s[:2] + "*" * (len(s) - 4) + s[-2:] + "  (%d chars)" % len(s)
+def when(t): return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+c = configparser.ConfigParser(interpolation=None)
+c.read(os.path.join(d, "config.ini"))
+a, dev = c["account"] if "account" in c else {}, c["device"] if "device" in c else {}
+user, pw = a.get("username", ""), a.get("password", "")
+print("     Username : %s" % (user or "(empty)"))
+print("     Password : %s" % (pw if reveal else ("*" * 8 + "  (%d chars)" % len(pw) if pw else "(empty)")))
+if not reveal: print("                (see it with: vpn account --reveal)")
+print("     Device   : %s" % (dev.get("name") or "(none)"))
+print("     Device token/secret saved: %s / %s" % ("yes" if dev.get("token") else "NO", "yes" if dev.get("secret") else "NO"))
+try:
+    tok = open(os.path.join(d, "token")).read().strip()
+    p = tok.split(".")[1]; p += "=" * (-len(p) % 4)
+    j = json.loads(base64.urlsafe_b64decode(p))
+    exp = j.get("exp", 0); left = exp - time.time()
+    state = "valid, %dh %dm left" % (left // 3600, left % 3600 // 60) if left > 0 else "EXPIRED"
+    print("     Session  : user id %s, issued %s, expires %s (%s)" % (j.get("uid"), when(j.get("iat", 0)), when(exp), state))
+except FileNotFoundError:
+    print("     Session  : no token file (not logged in?)")
+except Exception:
+    print("     Session  : token present but unreadable")
+try:
+    lines = open(os.path.join(d, "openvpn", "auth")).read().split("\n")
+    print("     OpenVPN  : device login saved (user %s)" % mask(lines[0].strip()))
+except FileNotFoundError:
+    print("     OpenVPN  : no device login file")
+PY
+  info "Wrong account? Log in again with: vpn login"
 }
 
 cmd_autostart() {
@@ -277,6 +366,7 @@ $(c 36)CyberGhost VPN$(c 0) - short commands
   vpn type traffic|torrent|streaming
   vpn autostart on|off      connect automatically at boot
   vpn nopass on|off         no sudo password for vpn commands
+  vpn account [--reveal]    saved login: username, masked password, session expiry (alias: vpnme)
   vpn login                 log in again / change account
   vpn debug [cc]            record why a connect fails (/tmp/cyberghost-debug.trace)
   vpn edit                  edit $ENV_FILE
@@ -288,7 +378,7 @@ $(c 36)Short aliases$(c 0) (type these anywhere)
   vpnon [cc] [city]   connect          vpnoff      disconnect
   vpnstatus           status + IP      vpnip       public IP only
   vpnlist [cc]        countries/cities vpnhelp     this help
-  vpnsetup            install / log in / re-run setup
+  vpnme               account details  vpnsetup    install / log in / re-run setup
   vpn                 menu
 EOF
 }
@@ -301,10 +391,11 @@ cmd_menu() {
   2) Connect to another country    7) Switch OpenVPN / WireGuard
   3) Disconnect                    8) Autostart on boot on/off
   4) Status + public IP            9) Log in again / setup
-  5) List countries A-Z            h) Help (all commands)
+  5) List countries A-Z            a) Account details (login)
+                                   h) Help (all commands)
                                    0) Quit
 
-  Shortcuts: vpnon [cc]  vpnoff  vpnstatus  vpnlist [cc]  vpnip  vpnhelp  vpnsetup
+  Shortcuts: vpnon [cc]  vpnoff  vpnstatus  vpnlist [cc]  vpnip  vpnme  vpnhelp  vpnsetup
 EOF
     local a; read -rp "Choose: " a </dev/tty || return
     # each action runs in a subshell so an error returns to the menu instead of closing it
@@ -314,10 +405,14 @@ EOF
       3) ( cmd_off ) ;;
       4) ( cmd_status ) ;;
       5) ( cmd_list ) ;;
-      6) read -rp "Country name or code: " a </dev/tty; local ci; read -rp "City (Enter = random): " ci </dev/tty; ( cmd_default "$a" "$ci" ) ;;
+      6) read -rp "Country name or code: " a </dev/tty
+         if a="$( ( resolve_cc "$a" ) )"; then
+           local ci; read -rp "City (Enter = random): " ci </dev/tty; ( cmd_default "$a" "$ci" )
+         fi ;;
       7) if [ "$VPN_PROTOCOL" = openvpn ]; then ( cmd_proto wireguard ); else ( cmd_proto openvpn ); fi ;;
       8) if systemctl is-enabled cyberghost-vpn >/dev/null 2>&1; then ( cmd_autostart off ); else ( cmd_autostart on ); fi ;;
       9) ( cmd_login ) ;;
+      a|A) ( cmd_account ) ;;
       h|H|help|\?) cmd_help ;;
       0|q|"") return ;;
       *)
@@ -331,7 +426,7 @@ EOF
         esac
         case "${w[0]:-}" in
           ""|menu) ;;
-          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|edit|setup|debug|help)
+          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|account|me|whoami|user|edit|setup|debug|help)
             ( bash "$SELF" "${w[@]}" ) ;;
           *) warn "unknown choice: $a  (type a number, h for help, or a command like: vpnon de)" ;;
         esac ;;
@@ -361,6 +456,7 @@ case "$CMD" in
   autostart)           cmd_autostart "$@" ;;
   nopass)              cmd_nopass "$@" ;;
   login)               cmd_login ;;
+  account|me|whoami|user) cmd_account "$@" ;;
   edit)                cmd_edit ;;
   debug)               cmd_debug "$@" ;;
   setup)               cmd_setup "$@" ;;

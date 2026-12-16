@@ -129,6 +129,7 @@ alias vpnstatus='vpn status'
 alias vpnlist='vpn list'
 alias vpnip='vpn ip'
 alias vpnhelp='vpn help'
+alias vpnme='vpn account'
 alias vpnsetup='bash \"\$CYBERGHOST_VPN_HOME/cyberghost-setup.sh\"'
 # <<< cyberghost-vpn <<<"
 for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
