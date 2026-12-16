@@ -253,7 +253,21 @@ EOF
       9) ( cmd_login ) ;;
       h|H|help|\?) cmd_help ;;
       0|q|"") return ;;
-      *) warn "unknown choice: $a" ;;
+      *)
+        # typed commands also work here: vpnon de, vpn off, status, list us ...
+        local -a w; read -ra w <<<"$a"
+        case "${w[0]}" in
+          vpn) w=("${w[@]:1}") ;;
+          vpnhelp) w=(help) ;;
+          vpnsetup) w=(setup "${w[@]:1}") ;;
+          vpn*) w=("${w[0]#vpn}" "${w[@]:1}") ;;
+        esac
+        case "${w[0]:-}" in
+          ""|menu) ;;
+          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|edit|setup|help)
+            ( bash "$SELF" "${w[@]}" ) ;;
+          *) warn "unknown choice: $a  (type a number, h for help, or a command like: vpnon de)" ;;
+        esac ;;
     esac
     # shellcheck disable=SC1090
     [ -f "$ENV_FILE" ] && . "$ENV_FILE"
@@ -261,6 +275,7 @@ EOF
 }
 
 PY=$(command -v python3 || true)
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 CMD="${1:-menu}"; shift 2>/dev/null || true
 case "$CMD" in
   menu)                cmd_menu ;;
