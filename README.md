@@ -33,5 +33,17 @@ own login. It then asks for a default country and adds the shell commands. Re-ru
 | `vpn nopass on\|off` | no sudo password for vpn commands |
 | `vpn login` | log in again |
 | `vpn uninstall` | remove the CLI |
+| `vpnme` / `vpn account` | saved login: username, device, session expiry (`--reveal` shows the password) |
+| `vpn tray install` | top-bar GUI: connect/disconnect, any country, protocol, IP; starts at login |
+| `vpn version` | installed CyberGhost CLI version |
+| `vpn debug sg` | record a failed connect to `/tmp/cyberghost-debug.trace` |
+
+## Notes
+- Needs CyberGhost CLI **1.5 or newer** (setup installs 1.6.0). The old 1.4.1 build fails silently on
+  Ubuntu 24.04+/26.04: its bundled OpenSSL breaks the system `openssl`/`openvpn` it calls, and its
+  WireGuard CA is missing. `vpn` applies workarounds automatically if 1.4.x is still installed, but
+  upgrading (`vpnsetup --update`) is the real fix.
+- `vpn on` checks that a tunnel interface really came up; CyberGhost itself can exit "successfully"
+  without connecting.
 
 Settings: `~/cyberghost-vpn/.env` (country, protocol, server type; no password).

@@ -25,6 +25,9 @@ warn() { echo "$(c 33)  !  $*$(c 0)"; }
 info() { echo "     $*"; }
 fail() { echo "$(c 31)  X  $*$(c 0)" >&2; exit 1; }
 
+# No terminal (e.g. the tray app) + SUDO_ASKPASS set: ask for the sudo password graphically.
+sudo() { if [ ! -t 0 ] && [ -n "${SUDO_ASKPASS:-}" ]; then command sudo -A "$@"; else command sudo "$@"; fi; }
+
 # ---------- settings ----------
 VPN_COUNTRY="us"; VPN_CITY=""; VPN_TYPE="traffic"; VPN_PROTOCOL="openvpn"
 # shellcheck disable=SC1090
@@ -46,11 +49,74 @@ EOF
 
 # The CLI must run as root. It finds its login in /home/$SUDO_USER/.cyberghost
 # (it ignores $HOME), so sudo from your own user is all it needs.
+# CyberGhost 1.4.x (legacy layout, certs/ folder) looks for its certificates at the
+# RELATIVE path ../certs/<proto>/ca.crt, so run it from inside /usr/local/cyberghost.
+# 1.5+ (openvpn/ and wireguard/ folders) doesn't need any of the workarounds below.
+CG_HOME=/usr/local/cyberghost
+cg_legacy() { [ -d "$CG_HOME/certs" ]; }
+if cg_legacy; then CG_CWD="$CG_HOME/certs"; else CG_CWD="$CG_HOME"; fi
+cg_version() { cat "$CG_HOME/version" 2>/dev/null || grep -m1 -o '[0-9][0-9.]*' "$CG_HOME/readME.txt" 2>/dev/null || echo "?"; }
 cg() {
   [ -x "$CG" ] || fail "CyberGhost CLI is not installed. Run: bash $APP_DIR/cyberghost-setup.sh"
-  sudo "$CG" "$@"
+  ( cd "$CG_CWD" 2>/dev/null || cd "$CG_HOME"; sudo "$CG" "$@" )
 }
-logged_in() { sudo test -f "/home/$USER/.cyberghost/config.ini"; }
+
+# CyberGhost is a PyInstaller bundle: it points LD_LIBRARY_PATH at its own old
+# libssl/libcrypto, and every command it runs (openssl, openvpn, wg, ip ...) inherits
+# that and breaks - e.g. "openssl x509 -enddate" fails, so connects quit silently.
+# Fix: /usr/bin/cyberghostvpn becomes a launcher that puts wrappers first in PATH;
+# each wrapper restores the normal library path and runs the real system command.
+CG_SYSBIN="$CG_HOME/sysbin"
+CG_WRAPPED="openssl openvpn wg wg-quick ip resolvconf resolvectl curl systemctl iptables ip6tables nft sysctl modprobe pidof"
+launcher_ok() { [ ! -L "$CG" ] && grep -q "$CG_SYSBIN" "$CG" 2>/dev/null && [ -x "$CG_SYSBIN/_clean" ]; }
+ensure_launcher() {
+  launcher_ok && return 0
+  [ -x "$CG_HOME/cyberghostvpn" ] || return 0
+  info "installing CyberGhost launcher (fixes its bundled-library clash with system openssl/openvpn)"
+  sudo mkdir -p "$CG_SYSBIN"
+  sudo tee "$CG_SYSBIN/_clean" >/dev/null <<'SH'
+#!/bin/sh
+# run the real system command without CyberGhost's bundled libraries
+n=$(basename "$0")
+if [ -n "${LD_LIBRARY_PATH_ORIG+x}" ]; then LD_LIBRARY_PATH=$LD_LIBRARY_PATH_ORIG; export LD_LIBRARY_PATH; else unset LD_LIBRARY_PATH; fi
+PATH=$(printf '%s' "$PATH" | sed 's#/usr/local/cyberghost/sysbin:##g'); export PATH
+for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  [ -x "$d/$n" ] && exec "$d/$n" "$@"
+done
+echo "$n: not found" >&2; exit 127
+SH
+  sudo chmod 755 "$CG_SYSBIN/_clean"
+  local b; for b in $CG_WRAPPED; do sudo ln -sf _clean "$CG_SYSBIN/$b"; done
+  sudo rm -f "$CG"
+  sudo tee "$CG" >/dev/null <<SH
+#!/bin/sh
+# launcher written by vpn.sh: see ensure_launcher there
+PATH=$CG_SYSBIN:\$PATH; export PATH
+exec $CG_HOME/cyberghostvpn "\$@"
+SH
+  sudo chmod 755 "$CG"
+}
+# workarounds only for the legacy 1.4.x CLI
+ensure_fixes() { cg_legacy || return 0; ensure_launcher; ensure_wg_cert; }
+cmd_fix() {
+  if ! cg_legacy && [ "${1:-}" != --force ]; then
+    ok "CyberGhost $(cg_version) needs no fixes  (force the library launcher anyway: vpn fix --force)"; return
+  fi
+  ensure_launcher; cg_legacy && VPN_PROTOCOL=wireguard ensure_wg_cert
+  launcher_ok && ok "CyberGhost fixes in place" || fail "launcher not installed"
+}
+
+# CyberGhost's 1.4.1 package ships no WireGuard CA, so WireGuard connects quit silently.
+# Its WireGuard servers use the same CyberGhost Root CA as OpenVPN: reuse that one.
+ensure_wg_cert() {
+  [ "$VPN_PROTOCOL" = wireguard ] || return 0
+  [ -f "$CG_HOME/certs/wireguard/ca.crt" ] && return 0
+  [ -f "$CG_HOME/certs/openvpn/ca.crt" ] || { warn "no CyberGhost CA found to use for WireGuard"; return 0; }
+  info "adding missing WireGuard CA (copy of CyberGhost Root CA)"
+  sudo mkdir -p "$CG_HOME/certs/wireguard" && sudo cp "$CG_HOME/certs/openvpn/ca.crt" "$CG_HOME/certs/wireguard/ca.crt" \
+    && sudo chmod 644 "$CG_HOME/certs/wireguard/ca.crt"
+}
+logged_in() { [ -f "/home/$USER/.cyberghost/config.ini" ] || sudo test -f "/home/$USER/.cyberghost/config.ini"; }
 
 proto_args() { [ "$VPN_PROTOCOL" = wireguard ] && echo "--wireguard" || true; }
 
@@ -59,6 +125,7 @@ cmd_on() {
   local cc="${1:-$VPN_COUNTRY}" city="${2:-}" args=()
   [ -z "$city" ] && [ -z "${1:-}" ] && city="$VPN_CITY"
   logged_in || fail "not logged in yet. Run: vpn login"
+  ensure_fixes
   cc="$(resolve_cc "$cc")" || exit 1
   case "$VPN_TYPE" in
     torrent)   args+=(--torrent) ;;
@@ -76,6 +143,13 @@ cmd_on() {
 
 # The CyberGhost CLI often exits 0 even when the tunnel never came up, so check for real.
 vpn_iface() { ip -br link 2>/dev/null | awk '$1 ~ /^(wg|tun|cyberghost)/ {sub(/@.*/,"",$1); print $1; exit}'; }
+# CyberGhost 1.5.2+ keeps per-user connection logs here
+show_cg_log() {
+  local f; f="$(ls -t "/var/log/cyberghost/$USER"/* 2>/dev/null | head -1)"
+  [ -n "$f" ] && [ -r "$f" ] || return 0
+  info "last lines of CyberGhost log ($f):"
+  tail -n 15 "$f" | grep -viE 'password|token|secret|private' | sed 's/^/       /'
+}
 verify_up() {
   local i
   for _ in 1 2 3 4 5; do i="$(vpn_iface)"; [ -n "$i" ] && break; sleep 1; done
@@ -84,6 +158,7 @@ verify_up() {
   else
     echo "$(c 31)  X  connect FAILED: no VPN interface came up - your traffic is NOT protected$(c 0)" >&2
     info "try: vpn proto openvpn   (then connect again)" >&2
+    show_cg_log >&2
     info "or record the reason: vpn debug ${cc:-de}" >&2
     cmd_ip; return 1
   fi
@@ -91,6 +166,7 @@ verify_up() {
 
 cmd_server() {
   [ -n "${1:-}" ] || fail "usage: vpn server <server-name>   (see: vpn list <cc> <city>)"
+  ensure_fixes
   # shellcheck disable=SC2207
   local p=($(proto_args))
   cg --server "$1" "${p[@]}" --connect
@@ -279,6 +355,7 @@ cmd_autostart() {
     on)
       local args="--traffic --country-code $VPN_COUNTRY"
       [ "$VPN_PROTOCOL" = wireguard ] && args="$args --wireguard"
+      ensure_fixes
       sudo tee "$UNIT" >/dev/null <<EOF
 [Unit]
 Description=CyberGhost VPN ($VPN_COUNTRY)
@@ -289,6 +366,7 @@ After=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 Environment=SUDO_USER=$USER
+WorkingDirectory=$CG_CWD
 ExecStart=$CG $args --connect
 ExecStop=$CG --stop
 
@@ -325,19 +403,56 @@ cmd_debug() {
   # shellcheck disable=SC2207
   local p=($(proto_args))
   say "Debug: one $VPN_PROTOCOL connect to $cc, recording what CyberGhost runs -> $out"
-  ( cd /tmp && sudo strace -f -s 400 -e trace=execve,write -o "$out" "$CG" --traffic --country-code "$cc" "${p[@]}" --connect )
-  sudo chmod 644 "$out"
+  ensure_fixes
+  sudo rm -f "$out"   # an old trace owned by another user can't be overwritten in /tmp
+  ( cd "$CG_CWD" && sudo strace -f -s 400 -e trace=%file,%network,execve,write,exit_group -o "$out" "$CG" --traffic --country-code "$cc" "${p[@]}" --connect )
+  sudo test -s "$out" || fail "strace could not record anything to $out"
+  sudo chown "$USER" "$out"; sudo chmod 600 "$out"   # may contain a one-off WireGuard key
   ip -br link | grep -iE 'wg|tun|cyber' || warn "no VPN interface came up"
   cmd_ip
   cg --stop >/dev/null 2>&1 || true
   ok "trace saved: $out  (share it to diagnose; then run vpnoff if needed)"
 }
 
+TRAY_DESKTOP="cyberghost-vpn-tray.desktop"
+cmd_tray() {
+  local apps="$HOME/.local/share/applications" auto="$HOME/.config/autostart"
+  case "${1:-}" in
+    install)
+      python3 -I -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1')" 2>/dev/null || {
+        info "installing the tray library (gir1.2-ayatanaappindicator3-0.1, zenity)"
+        sudo apt-get install -y -qq gir1.2-ayatanaappindicator3-0.1 gir1.2-notify-0.7 zenity || fail "apt install failed"; }
+      mkdir -p "$apps" "$auto"
+      cat > "$apps/$TRAY_DESKTOP" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=CyberGhost VPN
+Comment=Connect / disconnect CyberGhost VPN from the top bar
+Exec=python3 $APP_DIR/vpn-tray.py
+Icon=network-vpn-symbolic
+Categories=Network;
+Terminal=false
+X-GNOME-Autostart-enabled=true
+DESKTOP
+      cp "$apps/$TRAY_DESKTOP" "$auto/$TRAY_DESKTOP"
+      ok "tray installed: in the app grid as \"CyberGhost VPN\", and starts at login"
+      cmd_tray start ;;
+    remove|uninstall)
+      pkill -f "$APP_DIR/vpn-tray.py" 2>/dev/null; rm -f "$apps/$TRAY_DESKTOP" "$auto/$TRAY_DESKTOP"; ok "tray removed" ;;
+    start|"")
+      pgrep -f "$APP_DIR/vpn-tray.py" >/dev/null && { info "tray is already running (top bar)"; return; }
+      python3 -I -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1')" 2>/dev/null || fail "tray not installed yet. Run: vpn tray install"
+      setsid -f python3 "$APP_DIR/vpn-tray.py" >/dev/null 2>&1 </dev/null; ok "tray started (look at the top bar)" ;;
+    stop) pkill -f "$APP_DIR/vpn-tray.py" && ok "tray stopped" || info "tray was not running" ;;
+    *) fail "usage: vpn tray [install|start|stop|remove]" ;;
+  esac
+}
+
 cmd_edit()      { save_env_if_missing; "${EDITOR:-nano}" "$ENV_FILE"; }
 save_env_if_missing() { [ -f "$ENV_FILE" ] || save_env; }
 cmd_setup()     { bash "$APP_DIR/cyberghost-setup.sh" "$@"; }
 cmd_uninstall() {
-  cmd_autostart off >/dev/null 2>&1; cmd_nopass off >/dev/null 2>&1
+  cmd_autostart off >/dev/null 2>&1; cmd_nopass off >/dev/null 2>&1; cmd_tray remove >/dev/null 2>&1
   [ -x "$CG" ] && cg --stop >/dev/null 2>&1
   sudo rm -rf /usr/local/cyberghost "/home/$USER/.cyberghost"; sudo rm -f "$CG"
   [ -f "$HOME/.bashrc" ] && sed -i '/# >>> cyberghost-vpn >>>/,/# <<< cyberghost-vpn <<</d' "$HOME/.bashrc"
@@ -369,6 +484,9 @@ $(c 36)CyberGhost VPN$(c 0) - short commands
   vpn account [--reveal]    saved login: username, masked password, session expiry (alias: vpnme)
   vpn login                 log in again / change account
   vpn debug [cc]            record why a connect fails (/tmp/cyberghost-debug.trace)
+  vpn fix [--force]         (re)apply workarounds for old CyberGhost 1.4.x (automatic; 1.5+ needs none)
+  vpn version               installed CyberGhost CLI version
+  vpn tray install          top-bar GUI (connect/disconnect/countries); also: vpn tray start|stop|remove
   vpn edit                  edit $ENV_FILE
   vpn setup                 run the full setup again (safe)
   vpn uninstall             remove the CyberGhost CLI
@@ -426,7 +544,7 @@ EOF
         esac
         case "${w[0]:-}" in
           ""|menu) ;;
-          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|account|me|whoami|user|edit|setup|debug|help)
+          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|account|me|whoami|user|edit|setup|debug|fix|version|tray|gui|help)
             ( bash "$SELF" "${w[@]}" ) ;;
           *) warn "unknown choice: $a  (type a number, h for help, or a command like: vpnon de)" ;;
         esac ;;
@@ -459,6 +577,9 @@ case "$CMD" in
   account|me|whoami|user) cmd_account "$@" ;;
   edit)                cmd_edit ;;
   debug)               cmd_debug "$@" ;;
+  fix)                 cmd_fix "$@" ;;
+  tray|gui)            cmd_tray "$@" ;;
+  version|-v|--version) info "CyberGhost CLI $(cg_version)" ;;
   setup)               cmd_setup "$@" ;;
   uninstall)           cmd_uninstall ;;
   help|-h|--help)      cmd_help ;;

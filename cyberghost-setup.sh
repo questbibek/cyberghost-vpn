@@ -23,9 +23,8 @@
 # =============================================================
 set -euo pipefail
 
-CG_VERSION="${CG_VERSION:-1.4.1}"
-CG_BUILD="${CG_BUILD:-ubuntu-22.04}"   # newest Linux build CyberGhost publishes; works on 24.04+/26.04
-CG_URL="https://download.cyberghostvpn.com/linux/cyberghostvpn-$CG_BUILD-$CG_VERSION.zip"
+CG_VERSION="${CG_VERSION:-1.6.0}"   # one package for all distros since 1.5.2
+CG_URL="${CG_URL:-https://download.cyberghostvpn.com/linux/cyberghostvpn-linux-x86_64-$CG_VERSION.zip}"
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UPDATE=0; [ "${1:-}" = "--update" ] && UPDATE=1
 
@@ -68,22 +67,31 @@ command -v resolvconf >/dev/null || warn "no resolvconf command: DNS through the
 # ---------- 2. CyberGhost CLI ----------
 say "2/5 CyberGhost CLI"
 if [ -x /usr/local/cyberghost/cyberghostvpn ] && [ "$UPDATE" = 0 ]; then
-  ok "already installed ($(grep -m1 -o 'Version: [0-9.]*' /usr/local/cyberghost/readME.txt 2>/dev/null || echo present))"
+  ok "already installed ($(cat /usr/local/cyberghost/version 2>/dev/null || grep -m1 -o 'Version: [0-9.]*' /usr/local/cyberghost/readME.txt 2>/dev/null || echo present))"
+  [ -d /usr/local/cyberghost/certs ] && warn "this is the old 1.4.x CLI; upgrade to $CG_VERSION with: vpnsetup --update"
 else
   tmp="$(mktemp -d /tmp/cyberghost-dl.XXXXXX)"
   trap 'rm -rf "$tmp"' EXIT
   info "downloading $CG_URL"
-  curl -fsSL --retry 2 -o "$tmp/cg.zip" "$CG_URL" || fail "download failed (check internet, or set CG_VERSION / CG_BUILD)"
+  curl -fsSL --retry 2 -o "$tmp/cg.zip" "$CG_URL" || fail "download failed (check internet, or set CG_VERSION / CG_URL)"
   unzip -q "$tmp/cg.zip" -d "$tmp/x"
   src="$(find "$tmp/x" -maxdepth 2 -type d -name cyberghost | head -1)"
   [ -n "$src" ] && [ -f "$src/cyberghostvpn" ] || fail "unexpected zip layout"
   sudo rm -rf /usr/local/cyberghost
   sudo mkdir -p /usr/local/cyberghost
   sudo cp -r "$src/." /usr/local/cyberghost/
-  sudo chmod -R 755 /usr/local/cyberghost
+  # same permissions as CyberGhost's own installer: data 644, programs 755, openvpn/ 700
+  sudo find /usr/local/cyberghost -type d -exec chmod 755 {} +
+  sudo find /usr/local/cyberghost -type f -exec chmod 644 {} +
+  sudo chmod 755 /usr/local/cyberghost/cyberghostvpn
+  [ -f /usr/local/cyberghost/update-systemd-resolved ] && sudo chmod 755 /usr/local/cyberghost/update-systemd-resolved
+  [ -d /usr/local/cyberghost/openvpn ] && sudo chmod 700 /usr/local/cyberghost/openvpn
   sudo ln -sf /usr/local/cyberghost/cyberghostvpn /usr/bin/cyberghostvpn
   ok "installed to /usr/local/cyberghost  (command: cyberghostvpn)"
 fi
+
+# CyberGhost 1.4.1 on newer Ubuntu: launcher for its bundled-library clash + missing WireGuard CA
+bash "$APP_DIR/vpn.sh" fix || warn "could not apply CyberGhost fixes; run: vpn fix"
 
 # ---------- 3. login ----------
 say "3/5 Log in"
