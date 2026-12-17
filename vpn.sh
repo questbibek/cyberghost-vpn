@@ -154,7 +154,10 @@ verify_up() {
   local i
   for _ in 1 2 3 4 5; do i="$(vpn_iface)"; [ -n "$i" ] && break; sleep 1; done
   if [ -n "$i" ]; then
-    ok "tunnel up ($i)"; cmd_ip
+    ok "tunnel up ($i)"
+    # remember what we asked CyberGhost for: virtual locations (e.g. India) geolocate elsewhere
+    mkdir -p "$(dirname "$STATE")"; printf '%s\t%s\n' "${cc:-}" "${city:-${1:-}}" > "$STATE"
+    cmd_ip; note_virtual
   else
     echo "$(c 31)  X  connect FAILED: no VPN interface came up - your traffic is NOT protected$(c 0)" >&2
     info "try: vpn proto openvpn   (then connect again)" >&2
@@ -173,11 +176,25 @@ cmd_server() {
   verify_up
 }
 
-cmd_off()    { say "Disconnecting"; cg --stop; ok "disconnected"; }
+cmd_off()    { say "Disconnecting"; cg --stop; rm -f "$STATE"; ok "disconnected"; }
+
+# "in<TAB>mumbai" written after a successful connect, removed on disconnect
+STATE="${XDG_CACHE_HOME:-$HOME/.cache}/cyberghost-vpn/connected"
+connected_cc() { [ -n "$(vpn_iface)" ] && [ -s "$STATE" ] && cut -f1 "$STATE"; }
+note_virtual() {
+  local cc ipcc name; cc="$(connected_cc)"; [ -n "$cc" ] || return 0
+  ipcc="$(curl -s --max-time 6 https://ipinfo.io/country | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  [ -n "$ipcc" ] && [ "$ipcc" != "$cc" ] || return 0
+  name="$(awk -F'\t' -v c="$cc" 'tolower($2)==c {print $1; exit}' "$CACHE" 2>/dev/null)"
+  info "Note: ${name:-$cc} is a CyberGhost virtual location - the server is physically in ${ipcc^^}, so IP lookups show ${ipcc^^}."
+}
 cmd_status() {
   say "CyberGhost"; cg --status
   local i; i="$(vpn_iface)"
-  if [ -n "$i" ]; then ok "tunnel interface: $i"; else warn "no VPN interface - NOT connected"; fi
+  if [ -n "$i" ]; then
+    local loc; loc="$(connected_cc)"
+    ok "tunnel interface: $i${loc:+  (CyberGhost location: ${loc^^})}"
+  else warn "no VPN interface - NOT connected"; fi
   [ "$VPN_PROTOCOL" = wireguard ] && command -v wg >/dev/null && sudo wg show 2>/dev/null | head -5
   cmd_ip
   info "Defaults: country=$VPN_COUNTRY${VPN_CITY:+ city=$VPN_CITY} type=$VPN_TYPE protocol=$VPN_PROTOCOL"
@@ -199,7 +216,10 @@ CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/cyberghost-vpn/countries.tsv"
 countries() {  # prints "Name<TAB>CODE" sorted by name; cached for a day
   if [ ! -s "$CACHE" ] || [ -n "$(find "$CACHE" -mmin +1440 2>/dev/null)" ]; then
     mkdir -p "$(dirname "$CACHE")"
-    cg --traffic --country-code 2>/dev/null \
+    # 1.5+ lists without root (no password prompt); older versions need sudo
+    local raw; raw="$( cd "$CG_CWD" 2>/dev/null; "$CG" --traffic --country-code 2>/dev/null )" || true
+    grep -q '^| *1 ' <<<"$raw" || raw="$(cg --traffic --country-code 2>/dev/null)" || true
+    printf '%s\n' "$raw" \
       | awk -F'|' 'NF>=4 && $2 ~ /[0-9]/ { n=$3; c=$4; gsub(/^ +| +$/,"",n); gsub(/ /,"",c); print n "\t" c }' \
       | sort -f > "$CACHE.tmp" && [ -s "$CACHE.tmp" ] && mv "$CACHE.tmp" "$CACHE"
     rm -f "$CACHE.tmp"
@@ -415,15 +435,12 @@ cmd_debug() {
 }
 
 TRAY_DESKTOP="cyberghost-vpn-tray.desktop"
-cmd_tray() {
-  local apps="$HOME/.local/share/applications" auto="$HOME/.config/autostart"
-  case "${1:-}" in
-    install)
-      python3 -I -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1')" 2>/dev/null || {
-        info "installing the tray library (gir1.2-ayatanaappindicator3-0.1, zenity)"
-        sudo apt-get install -y -qq gir1.2-ayatanaappindicator3-0.1 gir1.2-notify-0.7 zenity || fail "apt install failed"; }
-      mkdir -p "$apps" "$auto"
-      cat > "$apps/$TRAY_DESKTOP" <<DESKTOP
+TRAY_APPS="$HOME/.local/share/applications"
+TRAY_AUTO="$HOME/.config/autostart"
+tray_running() { pgrep -f "$APP_DIR/vpn-tray.py" >/dev/null; }
+tray_deps()    { python3 -I -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1')" 2>/dev/null && command -v zenity >/dev/null; }
+tray_desktop() {
+  cat <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=CyberGhost VPN
@@ -434,18 +451,69 @@ Categories=Network;
 Terminal=false
 X-GNOME-Autostart-enabled=true
 DESKTOP
-      cp "$apps/$TRAY_DESKTOP" "$auto/$TRAY_DESKTOP"
-      ok "tray installed: in the app grid as \"CyberGhost VPN\", and starts at login"
+}
+cmd_tray() {
+  local sub="${1:-start}"; shift 2>/dev/null || true
+  case "$sub" in
+    install)
+      tray_deps || {
+        info "installing the tray libraries (gir1.2-ayatanaappindicator3-0.1, zenity)"
+        sudo apt-get install -y -qq gir1.2-ayatanaappindicator3-0.1 gir1.2-notify-0.7 zenity || fail "apt install failed"; }
+      mkdir -p "$TRAY_APPS"; tray_desktop > "$TRAY_APPS/$TRAY_DESKTOP"
+      ok "tray installed (app grid: \"CyberGhost VPN\")"
+      cmd_tray autostart on; cmd_tray restart ;;
+    start|open|on|"")
+      tray_running && { info "tray is already running (top bar)"; return; }
+      tray_deps || fail "tray not installed yet. Run: vpn tray install"
+      setsid -f python3 "$APP_DIR/vpn-tray.py" >/dev/null 2>&1 </dev/null; ok "tray started (top bar)" ;;
+    stop|quit|exit|off|close)
+      if tray_running; then pkill -f "$APP_DIR/vpn-tray.py"; ok "tray closed (VPN stays as it is)"; else info "tray was not running"; fi ;;
+    restart|reload)
+      tray_running && { pkill -f "$APP_DIR/vpn-tray.py"; sleep 0.5; }
       cmd_tray start ;;
+    autostart|startup|login)
+      case "${1:-}" in
+        on|yes|enable)   mkdir -p "$TRAY_AUTO"; tray_desktop > "$TRAY_AUTO/$TRAY_DESKTOP"; ok "tray starts at login: on" ;;
+        off|no|disable)  rm -f "$TRAY_AUTO/$TRAY_DESKTOP"; ok "tray starts at login: off" ;;
+        *) [ -f "$TRAY_AUTO/$TRAY_DESKTOP" ] && info "tray starts at login: on" || info "tray starts at login: off"
+           info "change with: vpn tray autostart on|off" ;;
+      esac ;;
+    status)
+      tray_deps    && info "installed:      yes" || info "installed:      no   (vpn tray install)"
+      tray_running && info "running:        yes" || info "running:        no   (vpn tray)"
+      [ -f "$TRAY_AUTO/$TRAY_DESKTOP" ] && info "start at login: on" || info "start at login: off" ;;
     remove|uninstall)
-      pkill -f "$APP_DIR/vpn-tray.py" 2>/dev/null; rm -f "$apps/$TRAY_DESKTOP" "$auto/$TRAY_DESKTOP"; ok "tray removed" ;;
-    start|"")
-      pgrep -f "$APP_DIR/vpn-tray.py" >/dev/null && { info "tray is already running (top bar)"; return; }
-      python3 -I -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1')" 2>/dev/null || fail "tray not installed yet. Run: vpn tray install"
-      setsid -f python3 "$APP_DIR/vpn-tray.py" >/dev/null 2>&1 </dev/null; ok "tray started (look at the top bar)" ;;
-    stop) pkill -f "$APP_DIR/vpn-tray.py" && ok "tray stopped" || info "tray was not running" ;;
-    *) fail "usage: vpn tray [install|start|stop|remove]" ;;
+      tray_running && pkill -f "$APP_DIR/vpn-tray.py"
+      rm -f "$TRAY_APPS/$TRAY_DESKTOP" "$TRAY_AUTO/$TRAY_DESKTOP"; ok "tray removed (the apt libraries are left installed)" ;;
+    help|-h)
+      cat <<TRAYHELP
+  vpn tray                  open the top-bar app          (alias: vpntray)
+  vpn tray stop             close it  (also: quit, exit)  - the VPN stays as it is
+  vpn tray restart          close + open (after an update)
+  vpn tray autostart on|off open it automatically at login
+  vpn tray status           installed / running / at login?
+  vpn tray install          install libraries + app-grid entry + start at login
+  vpn tray remove           remove it
+TRAYHELP
+      ;;
+    *) warn "unknown: vpn tray $sub"; cmd_tray help; return 2 ;;
   esac
+}
+
+cmd_update() {
+  [ -d "$APP_DIR/.git" ] || fail "$APP_DIR is not a git checkout; reinstall with the one-line installer (see README)"
+  say "Updating this tool ($APP_DIR)"
+  if [ -n "$(git -C "$APP_DIR" status --porcelain --untracked-files=no)" ]; then
+    fail "you have local changes in $APP_DIR; commit or stash them first"
+  fi
+  local before; before="$(git -C "$APP_DIR" rev-parse --short HEAD)"
+  git -C "$APP_DIR" pull --ff-only -q || fail "update failed (offline, or not on the main branch)"
+  local after; after="$(git -C "$APP_DIR" rev-parse --short HEAD)"
+  if [ "$before" = "$after" ]; then ok "already up to date ($after)"; return; fi
+  ok "updated $before -> $after"
+  git -C "$APP_DIR" log --oneline "$before..$after" | sed 's/^/     /'
+  tray_running && cmd_tray restart >/dev/null && info "top-bar app restarted"
+  info "if the update mentions a new CyberGhost app: vpnsetup --update"
 }
 
 cmd_edit()      { save_env_if_missing; "${EDITOR:-nano}" "$ENV_FILE"; }
@@ -486,9 +554,10 @@ $(c 36)CyberGhost VPN$(c 0) - short commands
   vpn debug [cc]            record why a connect fails (/tmp/cyberghost-debug.trace)
   vpn fix [--force]         (re)apply workarounds for old CyberGhost 1.4.x (automatic; 1.5+ needs none)
   vpn version               installed CyberGhost CLI version
-  vpn tray install          top-bar GUI (connect/disconnect/countries); also: vpn tray start|stop|remove
+  vpn tray [cmd]            top-bar app: (open) | stop | restart | autostart on|off | status | install | remove
   vpn edit                  edit $ENV_FILE
   vpn setup                 run the full setup again (safe)
+  vpn update                update this tool from GitHub
   vpn uninstall             remove the CyberGhost CLI
 
 $(c 36)Short aliases$(c 0) (type these anywhere)
@@ -497,6 +566,7 @@ $(c 36)Short aliases$(c 0) (type these anywhere)
   vpnstatus           status + IP      vpnip       public IP only
   vpnlist [cc]        countries/cities vpnhelp     this help
   vpnme               account details  vpnsetup    install / log in / re-run setup
+  vpntray [cmd]       top-bar app      (vpntray stop, vpntray autostart off, ...)
   vpn                 menu
 EOF
 }
@@ -510,10 +580,10 @@ cmd_menu() {
   3) Disconnect                    8) Autostart on boot on/off
   4) Status + public IP            9) Log in again / setup
   5) List countries A-Z            a) Account details (login)
-                                   h) Help (all commands)
+  t) Top-bar app (tray) open/close h) Help (all commands)
                                    0) Quit
 
-  Shortcuts: vpnon [cc]  vpnoff  vpnstatus  vpnlist [cc]  vpnip  vpnme  vpnhelp  vpnsetup
+  Shortcuts: vpnon [cc]  vpnoff  vpnstatus  vpnlist [cc]  vpnip  vpnme  vpntray  vpnhelp  vpnsetup
 EOF
     local a; read -rp "Choose: " a </dev/tty || return
     # each action runs in a subshell so an error returns to the menu instead of closing it
@@ -531,6 +601,7 @@ EOF
       8) if systemctl is-enabled cyberghost-vpn >/dev/null 2>&1; then ( cmd_autostart off ); else ( cmd_autostart on ); fi ;;
       9) ( cmd_login ) ;;
       a|A) ( cmd_account ) ;;
+      t|T) if tray_running; then ( cmd_tray stop ); else ( cmd_tray start ); fi ;;
       h|H|help|\?) cmd_help ;;
       0|q|"") return ;;
       *)
@@ -540,11 +611,12 @@ EOF
           vpn) w=("${w[@]:1}") ;;
           vpnhelp) w=(help) ;;
           vpnsetup) w=(setup "${w[@]:1}") ;;
+          vpntray) w=(tray "${w[@]:1}") ;;
           vpn*) w=("${w[0]#vpn}" "${w[@]:1}") ;;
         esac
         case "${w[0]:-}" in
           ""|menu) ;;
-          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|account|me|whoami|user|edit|setup|debug|fix|version|tray|gui|help)
+          on|connect|c|off|stop|disconnect|d|status|s|ip|list|ls|find|search|server|torrent|stream|streaming|default|country|proto|protocol|type|autostart|nopass|login|account|me|whoami|user|edit|setup|debug|fix|version|tray|gui|update|help)
             ( bash "$SELF" "${w[@]}" ) ;;
           *) warn "unknown choice: $a  (type a number, h for help, or a command like: vpnon de)" ;;
         esac ;;
@@ -580,6 +652,8 @@ case "$CMD" in
   fix)                 cmd_fix "$@" ;;
   tray|gui)            cmd_tray "$@" ;;
   version|-v|--version) info "CyberGhost CLI $(cg_version)" ;;
+  resolve)             resolve_cc "$@" ;;
+  update)              cmd_update ;;
   setup)               cmd_setup "$@" ;;
   uninstall)           cmd_uninstall ;;
   help|-h|--help)      cmd_help ;;

@@ -29,6 +29,8 @@ ENV_FILE = os.path.join(APP_DIR, ".env")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "cyberghost-vpn")
 COUNTRIES = os.path.join(CACHE, "countries.tsv")
 RECENT = os.path.join(CACHE, "recent")
+STATE = os.path.join(CACHE, "connected")  # "cc<TAB>city" written by vpn.sh after a connect
+AUTOSTART = os.path.expanduser("~/.config/autostart/cyberghost-vpn-tray.desktop")
 
 ICON_ON, ICON_OFF, ICON_BUSY = "network-vpn-symbolic", "network-vpn-disconnected-symbolic", "network-vpn-acquiring-symbolic"
 TERMINALS = (["ptyxis", "--"], ["gnome-terminal", "--"], ["kgx", "--"], ["x-terminal-emulator", "-e"])
@@ -111,40 +113,24 @@ class Tray:
         if self.busy:
             state = "\u23f3 Working\u2026"
         elif self.iface:
-            state = "\u25cf Connected (%s, %s)" % (self.iface, env.get("VPN_PROTOCOL"))
+            cc = self.connected_cc()
+            where = self.names.get(cc, cc.upper()) if cc else "VPN"
+            state = "\u25cf Connected: %s (%s)" % (where, env.get("VPN_PROTOCOL"))
         else:
             state = "\u25cb Not connected"
         self.item(m, state, sensitive=False)
         if self.ip:
             self.item(m, "IP %s \u00b7 %s, %s" % (self.ip.get("ip"), self.ip.get("city"), self.ip.get("country")), sensitive=False)
+            cc = self.connected_cc() if self.iface else None
+            ipcc = (self.ip.get("country") or "").lower()
+            if cc and ipcc and ipcc != cc:
+                self.item(m, "Virtual location: server is in %s, so IP lookups show %s" % (ipcc.upper(), ipcc.upper()), sensitive=False)
         m.append(Gtk.SeparatorMenuItem())
 
         dc = env.get("VPN_COUNTRY", "us")
         self.item(m, "Connect: %s" % self.names.get(dc, dc.upper()), lambda: self.connect(None), not self.busy)
 
-        to = Gtk.MenuItem(label="Connect to")
-        sub = Gtk.Menu()
-        recent = self.recent()
-        for cc in recent:
-            self.item(sub, "%s (%s)" % (self.names.get(cc, cc.upper()), cc.upper()), lambda cc=cc: self.connect(cc), not self.busy)
-        if recent:
-            sub.append(Gtk.SeparatorMenuItem())
-        letters = {}
-        for name, cc in self.countries:
-            letters.setdefault(name[:1].upper(), []).append((name, cc))
-        for letter in sorted(letters):
-            li = Gtk.MenuItem(label=letter)
-            lm = Gtk.Menu()
-            for name, cc in letters[letter]:
-                self.item(lm, "%s (%s)" % (name, cc.upper()), lambda cc=cc: self.connect(cc), not self.busy)
-            li.set_submenu(lm)
-            sub.append(li)
-        if not self.countries:
-            self.item(sub, "(loading country list\u2026)", sensitive=False)
-        to.set_submenu(sub)
-        to.set_sensitive(not self.busy)
-        m.append(to)
-
+        self.item(m, "Connect to another country\u2026", lambda: self.pick("Connect to", self.connect), not self.busy)
         self.item(m, "Disconnect", self.disconnect, not self.busy)
         m.append(Gtk.SeparatorMenuItem())
 
@@ -160,8 +146,14 @@ class Tray:
         pi.set_submenu(pm)
         m.append(pi)
 
+        self.item(m, "Set default country\u2026", lambda: self.pick("Default country", lambda cc: self.run(["default", cc], quiet=True)), not self.busy)
         self.item(m, "Refresh status / IP", self.refresh_ip)
         self.item(m, "Open terminal menu", self.open_terminal)
+        m.append(Gtk.SeparatorMenuItem())
+        au = Gtk.CheckMenuItem(label="Start tray at login")
+        au.set_active(os.path.exists(AUTOSTART))
+        au.connect("toggled", lambda w: self.run(["tray", "autostart", "on" if w.get_active() else "off"], quiet=True))
+        m.append(au)
         self.item(m, "Stop asking for my password\u2026", lambda: self.run(["nopass", "on"]), not self.busy)
         m.append(Gtk.SeparatorMenuItem())
         self.item(m, "Quit tray (VPN stays as it is)", Gtk.main_quit)
@@ -170,6 +162,12 @@ class Tray:
         self.ind.set_icon_full(ICON_BUSY if self.busy else (ICON_ON if self.iface else ICON_OFF), state)
 
     # ---------- actions ----------
+    def connected_cc(self):
+        try:
+            return open(STATE).read().split("\t")[0].strip().lower() or None
+        except FileNotFoundError:
+            return None
+
     def recent(self):
         try:
             return [l.strip() for l in open(RECENT) if l.strip()][:5]
@@ -181,6 +179,32 @@ class Tray:
         os.makedirs(CACHE, exist_ok=True)
         with open(RECENT, "w") as f:
             f.write("\n".join(r[:5]) + "\n")
+
+    def pick(self, title, then):
+        if not self.countries:
+            self.reload_countries()
+        if not self.countries:
+            self.notify("VPN", "country list not loaded yet; try again in a moment", "dialog-warning")
+            return
+        recent = self.recent()
+        rows = [(self.names.get(cc, cc.upper()), cc) for cc in recent]
+        rows += [(n, c) for n, c in self.countries if c not in recent]
+        args = ["zenity", "--list", "--title=CyberGhost VPN - " + title, "--text=Type to search, double-click to choose",
+                "--column=Country", "--column=Code", "--print-column=2", "--width=380", "--height=560"]
+        for name, cc in rows:
+            args += [("\u2605 " if cc in recent else "") + name, cc.upper()]
+
+        def work():
+            try:
+                out = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+            except FileNotFoundError:
+                out = ""
+                GLib.idle_add(self.notify, "VPN", "zenity is missing: sudo apt install zenity", "dialog-error")
+            cc = out.split("|")[0].strip().lower()
+            if cc:
+                GLib.idle_add(lambda: (then(cc), False)[1])
+
+        threading.Thread(target=work, daemon=True).start()
 
     def connect(self, cc):
         if cc:
@@ -219,7 +243,9 @@ class Tray:
         elif not quiet:
             if args[0] == "on":
                 ipl = next((l for l in lines if l.startswith("Public IP")), "")
-                self.notify("VPN connected", ipl or "tunnel up (%s)" % self.iface, ICON_ON)
+                cc = self.connected_cc()
+                self.notify("VPN connected: %s" % self.names.get(cc, (cc or "").upper() or "VPN"),
+                            ipl or "tunnel up (%s)" % self.iface, ICON_ON)
             elif args[0] == "off":
                 self.notify("VPN disconnected", "Your traffic is no longer going through CyberGhost", ICON_OFF)
             else:
